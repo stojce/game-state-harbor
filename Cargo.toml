@@ -1,0 +1,20 @@
+[package]
+name = "game-state-harbor"
+version = "0.1.0"
+description = "A Redis-backed game state synchronization and persistence system for multiplayer games built in Rust"
+authors = ["Your Name <your.email@example.com>"]
+edition = "2021"
+
+[dependencies]
+redis = { version = "0.24", features = ["tokio-compact"] }
+tokio = { version = "1.0", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+log = "0.4"
+env_logger = "0.10"
+async-trait = "0.1"
+thiserror = "1.0"
+
+[dev-dependencies]
+test-case = "3.0"
+mockall = "0.11"
