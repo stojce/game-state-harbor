@@ -1,99 +1,112 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use tokio::sync::RwLock;
+use tracing::{error, info, warn};
+use serde::{Serialize, Deserialize};
 
-/// Represents the current state of a game session
+use crate::redis_client::RedisClient;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameState {
     pub id: String,
-    pub players: HashMap<String, PlayerState>,
-    pub entities: HashMap<String, EntityState>,
-    pub timestamp: u64,
+    pub data: HashMap<String, String>,
     pub version: u64,
 }
 
-impl Default for GameState {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            players: HashMap::new(),
-            entities: HashMap::new(),
-            timestamp: 0,
-            version: 0,
+#[derive(Debug)]
+pub enum StateError {
+    RedisError(String),
+    SerializationError(String),
+    NotFound(String),
+}
+
+impl std::fmt::Display for StateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StateError::RedisError(msg) => write!(f, "Redis error: {}", msg),
+            StateError::SerializationError(msg) => write!(f, "Serialization error: {}", msg),
+            StateError::NotFound(id) => write!(f, "State not found: {}", id),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlayerState {
-    pub id: String,
-    pub position: [f32; 3],
-    pub health: f32,
-    pub rotation: [f32; 3],
-    pub last_updated: u64,
-}
+impl std::error::Error for StateError {}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EntityState {
-    pub id: String,
-    pub position: [f32; 3],
-    pub entity_type: String,
-    pub last_updated: u64,
-}
-
-/// Manages game state operations including updates, persistence, and synchronization
 pub struct StateManager {
-    pub state: GameState,
+    redis_client: RedisClient,
+    states: RwLock<HashMap<String, GameState>>,
 }
 
 impl StateManager {
-    pub fn new(game_id: &str) -> Self {
+    pub fn new(redis_client: RedisClient) -> Self {
         Self {
-            state: GameState {
-                id: game_id.to_string(),
-                ..Default::default()
-            },
+            redis_client,
+            states: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Updates player state in the current game state
-    pub fn update_player(&mut self, player_state: PlayerState) {
-        self.state.players.insert(player_state.id.clone(), player_state);
-        self.state.timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        self.state.version += 1;
-    }
+    pub async fn get_state(&self, id: &str) -> Result<GameState, StateError> {
+        // First check if we have the state in memory
+        let states = self.states.read().await;
+        if let Some(state) = states.get(id) {
+            info!("Retrieved state {} from memory cache", id);
+            return Ok(state.clone());
+        }
+        drop(states); // Release the read lock before acquiring write lock
 
-    /// Updates entity state in the current game state
-    pub fn update_entity(&mut self, entity_state: EntityState) {
-        self.state.entities.insert(entity_state.id.clone(), entity_state);
-        self.state.timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        self.state.version += 1;
-    }
-
-    /// Merges another game state into this one, resolving conflicts
-    pub fn merge_state(&mut self, other: &GameState) {
-        // Simple conflict resolution: take newer values
-        if other.timestamp > self.state.timestamp {
-            for (id, player) in &other.players {
-                if player.last_updated > self.state.players.get(id).map_or(0, |p| p.last_updated) {
-                    self.state.players.insert(id.clone(), player.clone());
-                }
+        // If not in memory, try to load from Redis
+        match self.redis_client.get_state(id).await {
+            Ok(Some(game_state)) => {
+                info!("Loaded state {} from Redis", id);
+                let mut states = self.states.write().await;
+                states.insert(id.to_string(), game_state.clone());
+                Ok(game_state)
             }
-        } else {
-            for (id, player) in &other.players {
-                if !self.state.players.contains_key(id) {
-                    self.state.players.insert(id.clone(), player.clone());
-                }
+            Ok(None) => {
+                warn!("State {} not found in Redis", id);
+                Err(StateError::NotFound(id.to_string()))
+            }
+            Err(e) => {
+                error!("Failed to retrieve state {}: {}", id, e);
+                Err(StateError::RedisError(e.to_string()))
             }
         }
+    }
 
-        // Update timestamp and version
-        self.state.timestamp = std::cmp::max(self.state.timestamp, other.timestamp);
-        self.state.version = std::cmp::max(self.state.version, other.version) + 1;
+    pub async fn save_state(&self, state: GameState) -> Result<(), StateError> {
+        match self.redis_client.save_state(&state).await {
+            Ok(_) => {
+                info!("Saved state {} to Redis", state.id);
+                let mut states = self.states.write().await;
+                states.insert(state.id.clone(), state);
+                Ok(())
+            }
+            Err(e) => {
+                error!("Failed to save state {} to Redis: {}", state.id, e);
+                Err(StateError::RedisError(e.to_string()))
+            }
+        }
+    }
+
+    pub async fn update_state(&self, id: &str, updates: HashMap<String, String>) -> Result<GameState, StateError> {
+        let mut current_state = match self.get_state(id).await {
+            Ok(state) => state,
+            Err(StateError::NotFound(_)) => {
+                // Create a new state if it doesn't exist
+                GameState {
+                    id: id.to_string(),
+                    data: HashMap::new(),
+                    version: 0,
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
+        for (key, value) in updates {
+            current_state.data.insert(key, value);
+        }
+        current_state.version += 1;
+
+        self.save_state(current_state.clone()).await?;
+        Ok(current_state)
     }
 }
